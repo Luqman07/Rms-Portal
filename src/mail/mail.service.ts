@@ -1,11 +1,16 @@
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import * as nodemailer from "nodemailer";
-import { SendMailDto } from "./dto/send-mail.dto";
+import { EmailJob, SendMailDto } from "./dto/send-mail.dto";
+import { InjectQueue } from "@nestjs/bullmq";
+import { Queue } from "bullmq";
 
 @Injectable()
 export class MailService {
-  constructor(private readonly configService: ConfigService) {}
+  constructor(
+    private readonly configService: ConfigService,
+    @InjectQueue("email_queue") private readonly mailQueue: Queue,
+  ) {}
   mailTransport() {
     // Implement mail transport logic here
     const transport = nodemailer.createTransport({
@@ -18,6 +23,18 @@ export class MailService {
       },
     });
     return transport;
+  }
+
+  async sendActivationMail(job: EmailJob) {
+    const jobPromise = await this.mailQueue.add("sendMail", job, {
+      attempts: 3, // Retry up to 3 times on failure
+      backoff: {
+        type: "exponential", // Use exponential backoff for retries
+        delay: 1000,
+      },
+    });
+    console.log(`Job ID ${JSON.stringify(job)} added to the email_queue`);
+    return jobPromise;
   }
 
   async sendMail({ to, subject, body }: SendMailDto): Promise<void> {

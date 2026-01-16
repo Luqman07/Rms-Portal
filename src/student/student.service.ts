@@ -17,7 +17,6 @@ import { buildStudentWhere } from "src/common/utils/buildWhere";
 import { getOffsetPagination } from "src/common/utils/pagination";
 import { ListStudentsQueryDto } from "./dto/pagination.dto";
 import { StatusDto } from "./dto/status.dto";
-import { QueueService } from "src/queue/queue.service";
 
 @Injectable()
 export class StudentService {
@@ -28,25 +27,46 @@ export class StudentService {
     private readonly prisma: PrismaService,
     private readonly authService: AuthService,
     private readonly mailService: MailService,
-    private readonly mailQueue: QueueService,
   ) {}
 
-  async addStudentToMailQueue(student: Student & { user: User }) {
-    await this.mailQueue.addMailJob({
+  async addStudentToMailQueue(
+    student: Partial<Student & { user: Partial<User> }>,
+  ) {
+    if (!student?.user?.email) {
+      this.logger.warn("Cannot send mail: student email is missing");
+      return;
+    }
+
+    const mailJob = {
       to: student.user.email,
       subject: "Welcome to the School Portal",
       body: `<p>Dear ${student.user.firstName},</p>
-             <p>Your student account has been created successfully.</p>
-             <p>Your admission number is: ${student.admissionNo}</p>
-             <p>Best regards,<br/>School Administration</p>`,
-    });
+           <p>Your student account has been created successfully.</p>
+           <p>Your admission number is: ${student.admissionNo}</p>
+           <p>Best regards,<br/>School Administration</p>`,
+    };
+
+    try {
+      await this.mailService.sendActivationMail(mailJob);
+      this.logger.log(
+        `Enqueued welcome email for student ID ${student.id} to ${student.user.email}`,
+      );
+    } catch (error) {
+      this.logger.error(
+        `Failed to enqueue welcome email for student ID ${student.id}: ${(error as Error)?.message}`,
+      );
+    }
   }
 
   async reuseableCreate(
     classMap: Map<string, string>,
     dto: CreateStudentDto,
   ): Promise<Partial<Student & { user: Partial<User> }>> {
-    const classId = classMap.get(dto.className.toLowerCase());
+    this.logger.log(`dto received: ${JSON.stringify(dto)}`);
+    const className = dto.className?.toLowerCase();
+    if (!className) throw new Error("className is required");
+    const classId = classMap.get(className);
+    if (!classId) throw new Error(`No class mapping for "${className}"`);
     const student = await this.prisma.student.create({
       data: {
         admissionNo: dto.admissionNo,
@@ -87,70 +107,7 @@ export class StudentService {
 
     return student;
   }
-  // async reusableFunc(): Promise<Partial<Student & { user: Partial<User> }>> {
-  //   try {
-  //     const classId = classMap.get(dto.className.toLowerCase());
-  //     const student = await this.prisma.student.create({
-  //       data: {
-  //         admissionNo: dto.admissionNo,
-  //         class: {
-  //           connect: { id: classId }, // connect to class
-  //         },
-  //         user: {
-  //           create: {
-  //             email: dto.email,
-  //             firstName: dto.firstName,
-  //             lastName: dto.lastName,
-  //             middleName: dto.middleName,
-  //             role: Role.STUDENT,
-  //             passwordHash: dto.password
-  //               ? await this.authService.hashedPassword(dto.password)
-  //               : null,
-  //           },
-  //         },
-  //       },
-  //       include: {
-  //         user: {
-  //           select: {
-  //             id: true,
-  //             email: true,
-  //             firstName: true,
-  //             lastName: true,
-  //             middleName: true,
-  //             role: true,
-  //           },
-  //         },
-  //         class: {
-  //           select: { id: true, name: true },
-  //         },
-  //       },
-  //     });
 
-  //     await this.mailService.sendMail({
-  //       to: student.user.email,
-  //       subject: "Welcome to the School Portal",
-  //       body: `<p>Dear ${student.user.firstName},</p>
-  //            <p>Your student account has been created successfully.</p>
-  //            <p>Your admission number is: ${student.admissionNo}</p>
-  //            <p>Best regards,<br/>School Administration</p>`,
-  //     });
-
-  //     // // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  //     // const { passwordHash, ...safeUser } = student.user;
-  //     // return safeUser;
-
-  //     return student;
-  //   } catch (error) {
-  //     if (error instanceof PrismaClientKnownRequestError) {
-  //       if (error.code === "P2002") {
-  //         throw new ForbiddenException("Email already exists");
-  //       }
-  //     }
-  //     throw error;
-  //   }
-  // }
-
-  // async getClassIdByName
   async onBoardStudent(
     dto: CreateStudentDto,
   ): Promise<Partial<Student & { user: Partial<User> }>> {
@@ -250,70 +207,71 @@ export class StudentService {
     }
   }
 
-  async bulkCreateStudents(
-    studentsData: CreateStudentDto[],
-  ): Promise<{ totalProcessed: number; totalCreated: number }> {
+  async bulkCreateStudents(studentsData: CreateStudentDto[]): Promise<{
+    totalProcessed: number;
+    totalCreated: number;
+    errors: { row: number; email: string; error: string }[];
+  }> {
     const totalStudents = studentsData.length;
     let createdCount = 0;
+    const allErrors: { row: number; email: string; error: string }[] = [];
 
-    this.logger.log(
-      `Starting bulk insert of ${totalStudents} students in batches of ${this.CHUNK_SIZE}.`,
-    );
+    this.logger.log(`Starting bulk insert of ${totalStudents} students.`);
+
+    // 1. Setup Class Map (Optimized)
     const classes = await this.prisma.class.findMany({
       select: { id: true, name: true },
     });
-
-    // 2. Create a lookup map (key: lowercase class name, value: class ID) for quick access
     const classMap = new Map<string, string>();
     classes.forEach((c) => classMap.set(c.name.toLowerCase(), c.id));
 
-    // Iterate through the data, advancing by the chunk size
+    // 2. Process in Chunks
     for (let i = 0; i < totalStudents; i += this.CHUNK_SIZE) {
-      // 1. Get the current chunk of data
       const chunk = studentsData.slice(i, i + this.CHUNK_SIZE);
-      const batchNumber = Math.floor(i / this.CHUNK_SIZE) + 1;
 
-      this.logger.debug(
-        `Processing batch ${batchNumber}: ${chunk.length} records.`,
+      // Create promises for this chunk
+      const createPromises = chunk.map((dto) =>
+        this.reuseableCreate(classMap, dto),
       );
 
-      // 2. Map each student object in the chunk to a Prisma 'create' Promise
-      const createPromises = chunk.map((studentDto) => {
-        // Prisma uses the 'data' field for the object content
-        return this.reuseableCreate(classMap, studentDto);
+      // 3. Execute concurrently and wait for ALL to finish (even failures)
+      const results = await Promise.allSettled(createPromises);
+
+      results.forEach((result, index) => {
+        const studentDto = chunk[index];
+        const currentRowNumber = i + index + 1; // Calculate actual row number in the list
+
+        if (result.status === "fulfilled") {
+          createdCount++;
+        } else {
+          // 4. Capture the specific error for this specific row
+          const error = result.reason as PrismaClientKnownRequestError;
+          const errorMessage =
+            error?.code === "P2002"
+              ? `${String(error.meta?.target)} has already been created`
+              : "Unknown error";
+
+          this.logger.error(
+            `Row ${currentRowNumber} (${studentDto.email}) failed: ${errorMessage}`,
+          );
+
+          allErrors.push({
+            row: currentRowNumber,
+            email: studentDto.email,
+            error: errorMessage,
+          });
+        }
       });
-
-      try {
-        // 3. Execute all Promises in the chunk concurrently using Promise.all
-        const results = await Promise.all(createPromises);
-        createdCount += results.length;
-        this.logger.log(
-          `Batch ${batchNumber} successfully created ${results.length} students.`,
-        );
-      } catch (error) {
-        // 4. Robust Error Handling: Log the error and decide whether to stop or continue.
-        // If a single record in the batch fails (e.g., unique key violation), the whole batch fails.
-        this.logger.error(
-          `Batch ${batchNumber} failed due to an error. Stopping operation.`,
-          // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-          error.stack,
-        );
-
-        // In a production app, you might log the failed chunk or insert remaining records.
-        // For this sample, we throw the error to halt the transaction.
-        throw new Error(
-          `Bulk upload failed at batch ${batchNumber}. Check logs for details.`,
-        );
-      }
     }
 
     this.logger.log(
-      `Bulk creation completed. Total students created: ${createdCount}/${totalStudents}.`,
+      `Bulk creation completed. Created: ${createdCount}, Failed: ${allErrors.length}`,
     );
 
     return {
       totalProcessed: totalStudents,
       totalCreated: createdCount,
+      errors: allErrors, // Return the list of exactly what went wrong
     };
   }
 

@@ -31,8 +31,9 @@ import { Role } from "src/common/enums/role.enum";
 export class StudentController {
   private logger = new Logger(StudentController.name);
   constructor(private readonly studentService: StudentService) {}
+
   @Get()
-  @Roles(Role.ADMIN, Role.TEACHER)
+  @Roles(Role.SCHOOL_ADMIN, Role.SUPER_ADMIN)
   findAll(@Query() query: ListStudentsQueryDto) {
     return this.studentService.getStudentsWithOffset(query);
   }

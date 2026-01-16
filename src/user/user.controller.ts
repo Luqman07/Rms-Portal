@@ -1,12 +1,13 @@
-import { Controller, Get, Param, UseGuards } from "@nestjs/common";
+import { Body, Controller, Get, Param, Patch } from "@nestjs/common";
 import { UserService } from "./user.service";
-import { JwtAuthGuard } from "src/auth/guard/jwt.guard";
+// import { Role } from "@prisma/client";
+// import { Roles } from "src/common/decorators/roles.decorator";
+import { UpdateRoleDto } from "./dto/updateUser.dto";
 
 @Controller("users")
 export class UserController {
   constructor(private readonly userService: UserService) {}
 
-  @UseGuards(JwtAuthGuard)
   @Get()
   async getAllUsers() {
     return await this.userService.getAllUsers();
@@ -15,5 +16,13 @@ export class UserController {
   @Get(":email")
   async getUserByEmail(@Param("email") email: string) {
     return await this.userService.getUserByEmail(email);
+  }
+
+  @Patch("role/:id")
+  async updateUserRole(
+    @Param("id") id: string,
+    @Body() updateRoleDto: UpdateRoleDto,
+  ) {
+    return await this.userService.updateUserRole(id, updateRoleDto.role);
   }
 }
