@@ -17,6 +17,7 @@ import { buildStudentWhere } from "src/common/utils/buildWhere";
 import { getOffsetPagination } from "src/common/utils/pagination";
 import { ListStudentsQueryDto } from "./dto/pagination.dto";
 import { StatusDto } from "./dto/status.dto";
+import { BatchEmailJob } from "src/mail/dto/send-mail.dto";
 
 @Injectable()
 export class StudentService {
@@ -34,7 +35,7 @@ export class StudentService {
   ) {
     if (!student?.user?.email) {
       this.logger.warn("Cannot send mail: student email is missing");
-      return;
+      throw new Error("Student email is required to send welcome mail");
     }
 
     const mailJob = {
@@ -47,7 +48,7 @@ export class StudentService {
     };
 
     try {
-      await this.mailService.sendActivationMail(mailJob);
+      await this.mailService.addMailtoQueue(mailJob);
       this.logger.log(
         `Enqueued welcome email for student ID ${student.id} to ${student.user.email}`,
       );
@@ -104,6 +105,56 @@ export class StudentService {
     });
 
     await this.addStudentToMailQueue(student);
+
+    return student;
+  }
+
+  async reuseableCreateWithoutEmail(
+    classMap: Map<string, string>,
+    dto: CreateStudentDto,
+  ): Promise<Partial<Student & { user: Partial<User> }>> {
+    this.logger.log(`dto received (no email): ${JSON.stringify(dto)}`);
+    const className = dto.className?.toLowerCase();
+    if (!className) throw new Error("className is required");
+    const classId = classMap.get(className);
+    if (!classId) throw new Error(`No class mapping for "${className}"`);
+    const student = await this.prisma.student.create({
+      data: {
+        admissionNo: dto.admissionNo,
+        class: {
+          connect: { id: classId }, // connect to class
+        },
+        user: {
+          create: {
+            email: dto.email,
+            firstName: dto.firstName,
+            lastName: dto.lastName,
+            middleName: dto.middleName,
+            role: Role.STUDENT,
+            passwordHash: dto.password
+              ? await this.authService.hashedPassword(dto.password)
+              : null,
+          },
+        },
+      },
+      include: {
+        user: {
+          select: {
+            id: true,
+            email: true,
+            firstName: true,
+            lastName: true,
+            middleName: true,
+            role: true,
+          },
+        },
+        class: {
+          select: { id: true, name: true },
+        },
+      },
+    });
+
+    // No email queuing here
 
     return student;
   }
@@ -215,6 +266,7 @@ export class StudentService {
     const totalStudents = studentsData.length;
     let createdCount = 0;
     const allErrors: { row: number; email: string; error: string }[] = [];
+    const successfulStudents: Partial<Student & { user: Partial<User> }>[] = [];
 
     this.logger.log(`Starting bulk insert of ${totalStudents} students.`);
 
@@ -231,7 +283,7 @@ export class StudentService {
 
       // Create promises for this chunk
       const createPromises = chunk.map((dto) =>
-        this.reuseableCreate(classMap, dto),
+        this.reuseableCreateWithoutEmail(classMap, dto), // Use version without email
       );
 
       // 3. Execute concurrently and wait for ALL to finish (even failures)
@@ -243,6 +295,7 @@ export class StudentService {
 
         if (result.status === "fulfilled") {
           createdCount++;
+          successfulStudents.push(result.value);
         } else {
           // 4. Capture the specific error for this specific row
           const error = result.reason as PrismaClientKnownRequestError;
@@ -262,6 +315,22 @@ export class StudentService {
           });
         }
       });
+    }
+
+    // 5. Send batch welcome emails for successful creations
+    if (successfulStudents.length > 0) {
+      const emailJobs = successfulStudents.map(student => ({
+        to: student.user?.email!,
+        subject: "Welcome to the School Portal",
+        body: `<p>Dear ${student.user?.firstName},</p>
+           <p>Your student account has been created successfully.</p>
+           <p>Your admission number is: ${student.admissionNo}</p>
+           <p>Best regards,<br/>School Administration</p>`,
+      }));
+
+      const batchJob: BatchEmailJob = { emails: emailJobs };
+      await this.mailService.sendBatchEmails(batchJob);
+      this.logger.log(`Queued batch email for ${successfulStudents.length} students`);
     }
 
     this.logger.log(
@@ -297,13 +366,20 @@ export class StudentService {
       dto.limit,
     );
 
+    const orderBy =
+      dto.sortBy === "firstName"
+        ? { user: { firstName: dto.sortOrder } }
+        : dto.sortBy === "lastName"
+          ? { user: { lastName: dto.sortOrder } }
+          : { [dto.sortBy || "createdAt"]: dto.sortOrder || "desc" };
+          
     const [total, items] = await this.prisma.$transaction([
       this.prisma.student.count({ where }),
       this.prisma.student.findMany({
         where,
         skip,
         take,
-        orderBy: { [dto.sortBy || "createdAt"]: dto.sortOrder || "desc" },
+        orderBy,
         include: {
           user: {
             select: {

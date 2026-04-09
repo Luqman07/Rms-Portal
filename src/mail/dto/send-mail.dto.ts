@@ -1,4 +1,6 @@
-import { IsEmail, IsNotEmpty, IsString } from "class-validator";
+import { IsEmail, IsNotEmpty, IsString, IsArray, ValidateNested, IsBoolean, IsOptional } from "class-validator";
+import { Type } from "class-transformer";
+import { error } from "console";
 
 export class SendMailDto {
   @IsString()
@@ -28,3 +30,22 @@ export class EmailJob {
   @IsString()
   userId?: string;
 }
+
+export class BatchEmailJob {
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => EmailJob)
+  emails: EmailJob[];
+}
+
+export class BatchEmailResult{
+  @IsBoolean()
+  success: boolean;
+  
+  @IsEmail()
+  recipient: string;
+
+  @IsOptional()
+  error?: string;
+}
+

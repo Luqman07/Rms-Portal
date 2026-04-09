@@ -64,6 +64,7 @@ export class UserService {
       data: { role },
       select: {
         id: true,
+        email: true,
         firstName: true,
         middleName: true,
         lastName: true,
